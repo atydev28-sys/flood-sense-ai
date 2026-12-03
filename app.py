@@ -115,7 +115,6 @@ def predict_custom_point(model, base_df, mean_vals, std_vals, target_date, lat, 
     if len(coords_df) > 0:
         dist_sq = (coords_df["lat"] - lat) ** 2 + (coords_df["lon"] - lon) ** 2
         min_dist_deg = float(np.sqrt(dist_sq.min()))
-        # Reject points inside the bounding box that are far out in the ocean / outside telemetry grid
         if min_dist_deg > 2.5:
             return None
         nearest = coords_df.loc[dist_sq.idxmin()]
@@ -357,20 +356,25 @@ if deep_model is not None:
 
     with tab3:
         st.subheader(f"Consolidated Regional Severe Flood Schedule (Next 5 Events from {selected_week})")
-        st.markdown("Chronological schedule of distinct regional flood events starting from your selected forecast week.")
+        st.markdown("Chronological schedule of distinct regional flood spells starting from your selected forecast week.")
 
         window_df = future_df[future_df["week_date"] >= selected_week].copy()
         severe_df = window_df[window_df["effective_severity"] == 2].copy()
 
         if len(severe_df) > 0:
+            severe_df = severe_df.sort_values(["Region", "week_date"]).copy()
             severe_df["dt"] = pd.to_datetime(severe_df["week_date"])
-            severe_df["event_group"] = severe_df["dt"].dt.to_period("M")
+
+            prev_region = severe_df["Region"].shift(1)
+            gap_days = (severe_df["dt"] - severe_df["dt"].shift(1)).dt.days
+            severe_df["spell_id"] = ((severe_df["Region"] != prev_region) | (gap_days > 14)).cumsum()
 
             consolidated = (
-                severe_df.groupby(["Region", "event_group"], as_index=False)
+                severe_df.groupby(["Region", "spell_id"], as_index=False)
                 .agg(
                     start_date=("dt", "min"),
                     end_date=("dt", "max"),
+                    active_weeks=("week_date", "nunique"),
                     max_precip=("projected_precip", "max"),
                     avg_runoff=("projected_runoff", "mean"),
                     avg_confidence=("severity_proba", "mean"),
@@ -390,11 +394,11 @@ if deep_model is not None:
             consolidated["avg_runoff"] = consolidated["avg_runoff"].round(2)
 
             schedule_table = consolidated[[
-                "Date Range", "Region", "Severity Tier", "AI Confidence", "max_precip", "avg_runoff"
+                "Date Range", "Region", "Severity Tier", "AI Confidence", "active_weeks", "max_precip", "avg_runoff"
             ]]
             schedule_table.columns = [
                 "Event Date Range", "Target River Basin / Region", "Severity Tier",
-                "Confidence", "Peak Rainfall (mm/hr)", "Avg Runoff Index"
+                "Confidence", "Active Weeks", "Peak Rainfall (mm/hr)", "Avg Runoff Index"
             ]
             st.dataframe(schedule_table, use_container_width=True)
         else:
@@ -402,29 +406,51 @@ if deep_model is not None:
 
     with tab4:
         st.subheader("📍 Custom Date & Coordinates Flood Simulator (India Grid)")
-        st.markdown("Enter any target date and coordinates within India (`6.5°N–37.5°N`, `68.0°E–97.5°E`) to run `FloodDeepNet` for that location.")
+        st.markdown("Pick a date and drag the **Latitude / Longitude** sliders (or click a basin preset) to move the red marker and inspect `FloodDeepNet` predictions.")
 
-        col_d, col_lat, col_lon = st.columns(3)
-        with col_d:
+        if "sim_lat" not in st.session_state:
+            st.session_state["sim_lat"] = 26.1
+        if "sim_lon" not in st.session_state:
+            st.session_state["sim_lon"] = 91.7
+
+        presets = {
+            "Guwahati (Assam)": (26.1, 91.7),
+            "Patna (Gangetic Plain)": (25.6, 85.1),
+            "Mumbai (Konkan / West)": (19.1, 72.9),
+            "Kochi (Western Ghats)": (10.0, 76.3),
+        }
+        p_cols = st.columns(len(presets) + 1)
+        with p_cols[0]:
             custom_date = st.date_input("Target Date", value=date.today() + timedelta(days=14))
-        with col_lat:
-            custom_lat = st.number_input(
-                "Latitude (°N)",
+        for idx, (label, (plat, plon)) in enumerate(presets.items(), start=1):
+            with p_cols[idx]:
+                st.write("")
+                if st.button(label, use_container_width=True):
+                    st.session_state["sim_lat"] = plat
+                    st.session_state["sim_lon"] = plon
+                    st.rerun()
+
+        s_col1, s_col2 = st.columns(2)
+        with s_col1:
+            custom_lat = st.slider(
+                "Drag Latitude (°N)",
                 min_value=INDIA_LAT_MIN,
                 max_value=INDIA_LAT_MAX,
-                value=26.1445,
-                step=0.05,
-                format="%.4f"
+                value=float(st.session_state["sim_lat"]),
+                step=0.1,
+                format="%.1f"
             )
-        with col_lon:
-            custom_lon = st.number_input(
-                "Longitude (°E)",
+            st.session_state["sim_lat"] = custom_lat
+        with s_col2:
+            custom_lon = st.slider(
+                "Drag Longitude (°E)",
                 min_value=INDIA_LON_MIN,
                 max_value=INDIA_LON_MAX,
-                value=91.7362,
-                step=0.05,
-                format="%.4f"
+                value=float(st.session_state["sim_lon"]),
+                step=0.1,
+                format="%.1f"
             )
+            st.session_state["sim_lon"] = custom_lon
 
         result = predict_custom_point(
             deep_model, full_history, feat_mean, feat_std,
@@ -432,7 +458,7 @@ if deep_model is not None:
         )
 
         if result is None:
-            st.error("🚫 Coordinates are outside the India NASA telemetry grid (open ocean or neighboring country). Please pick a coordinate on India's landmass.")
+            st.error("🚫 Coordinates are outside the India NASA telemetry grid (open ocean or neighboring country). Drag the sliders onto India's landmass.")
         else:
             severity_labels = {
                 2: ("🚨 SEVERE FLOOD EMERGENCY", "High flood risk expected at this location and date."),
@@ -442,7 +468,7 @@ if deep_model is not None:
             badge_text, summary_text = severity_labels[result["severity"]]
 
             st.markdown(f"### {badge_text}")
-            st.caption(f"{summary_text} — **Region:** {result['region']} | **Date:** {result['date']}")
+            st.caption(f"{summary_text} — **Region:** {result['region']} | **Date:** {result['date']} | **Coords:** ({result['lat']:.1f}°N, {result['lon']:.1f}°E)")
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("AI Confidence", f"{result['confidence'] * 100:.1f}%")
@@ -477,7 +503,7 @@ if deep_model is not None:
                 showocean=True,
                 oceancolor="rgb(225, 240, 255)",
             )
-            point_fig.update_traces(marker=dict(size=14, color="#E74C3C"))
+            point_fig.update_traces(marker=dict(size=16, color="#E74C3C"))
             point_fig.update_layout(margin=dict(l=0, r=0, t=10, b=0), height=420)
             st.plotly_chart(point_fig, use_container_width=True)
 else:
