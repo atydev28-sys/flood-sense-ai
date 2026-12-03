@@ -15,6 +15,10 @@ st.markdown("NASA Space Apps Challenge 2026 | PyTorch Deep Neural Network Traine
 
 device = torch.device("cpu")
 
+# Strict geographic bounds for India
+INDIA_LAT_MIN, INDIA_LAT_MAX = 6.5, 37.5
+INDIA_LON_MIN, INDIA_LON_MAX = 68.0, 97.5
+
 
 class FloodDeepNet(nn.Module):
     def __init__(self, input_dim):
@@ -83,29 +87,37 @@ def load_and_train_deep_engine():
     return model, df_train, X_mean, X_std
 
 
+def is_within_india(lat, lon):
+    return (INDIA_LAT_MIN <= lat <= INDIA_LAT_MAX) and (INDIA_LON_MIN <= lon <= INDIA_LON_MAX)
+
+
 def assign_region(lat, lon):
+    if not is_within_india(lat, lon):
+        return "Outside India Coverage Area"
     if lat > 24 and lon > 89:
         return "Northeast Basin (Assam / Brahmaputra)"
     elif lat < 15 and lon < 77:
         return "Southern Western Ghats (Kerala / Karnataka)"
     elif 20 < lat < 25 and lon < 74:
         return "Western Basin (Gujarat / Konkan)"
-    elif lat > 26 and lon < 80:
+    elif lat > 26 and 74 <= lon <= 89:
         return "Northern Gangetic Plain"
     else:
         return "Central / Eastern River Basin"
 
 
 def predict_custom_point(model, base_df, mean_vals, std_vals, target_date, lat, lon, multiplier):
-    features = [
-        "lat", "lon", "elevation", "catchment_factor", "flow_accumulation",
-        "precipitation", "sm_rootzone", "evapotranspiration", "grace_anomaly",
-        "canopy_water", "snow_melt", "runoff_index"
-    ]
+    if not is_within_india(lat, lon):
+        return None
+
     coords_df = base_df[["lat", "lon", "elevation", "catchment_factor", "flow_accumulation"]].drop_duplicates()
 
     if len(coords_df) > 0:
         dist_sq = (coords_df["lat"] - lat) ** 2 + (coords_df["lon"] - lon) ** 2
+        min_dist_deg = float(np.sqrt(dist_sq.min()))
+        # Reject points inside the bounding box that are far out in the ocean / outside telemetry grid
+        if min_dist_deg > 2.5:
+            return None
         nearest = coords_df.loc[dist_sq.idxmin()]
         elevation = float(nearest["elevation"])
         catchment_factor = float(nearest["catchment_factor"])
@@ -389,67 +401,84 @@ if deep_model is not None:
             st.info(f"No severe flood events predicted from {selected_week} onward with multiplier {rain_multiplier:.1f}x.")
 
     with tab4:
-        st.subheader("📍 Custom Date & Coordinates Flood Simulator")
-        st.markdown("Enter any target date and coordinates (`lat`, `lon`) to run `FloodDeepNet` for that exact spot.")
+        st.subheader("📍 Custom Date & Coordinates Flood Simulator (India Grid)")
+        st.markdown("Enter any target date and coordinates within India (`6.5°N–37.5°N`, `68.0°E–97.5°E`) to run `FloodDeepNet` for that location.")
 
         col_d, col_lat, col_lon = st.columns(3)
         with col_d:
             custom_date = st.date_input("Target Date", value=date.today() + timedelta(days=14))
         with col_lat:
-            custom_lat = st.number_input("Latitude", min_value=-90.0, max_value=90.0, value=26.1445, step=0.05, format="%.4f")
+            custom_lat = st.number_input(
+                "Latitude (°N)",
+                min_value=INDIA_LAT_MIN,
+                max_value=INDIA_LAT_MAX,
+                value=26.1445,
+                step=0.05,
+                format="%.4f"
+            )
         with col_lon:
-            custom_lon = st.number_input("Longitude", min_value=-180.0, max_value=180.0, value=91.7362, step=0.05, format="%.4f")
+            custom_lon = st.number_input(
+                "Longitude (°E)",
+                min_value=INDIA_LON_MIN,
+                max_value=INDIA_LON_MAX,
+                value=91.7362,
+                step=0.05,
+                format="%.4f"
+            )
 
         result = predict_custom_point(
             deep_model, full_history, feat_mean, feat_std,
             custom_date, custom_lat, custom_lon, rain_multiplier
         )
 
-        severity_labels = {
-            2: ("🚨 SEVERE FLOOD EMERGENCY", "High flood risk expected at this location and date."),
-            1: ("⚠️ MODERATE WATCH", "Elevated moisture or runoff; monitor local basin conditions."),
-            0: ("✅ SAFE", "Low projected flood risk under current parameters."),
-        }
-        badge_text, summary_text = severity_labels[result["severity"]]
+        if result is None:
+            st.error("🚫 Coordinates are outside the India NASA telemetry grid (open ocean or neighboring country). Please pick a coordinate on India's landmass.")
+        else:
+            severity_labels = {
+                2: ("🚨 SEVERE FLOOD EMERGENCY", "High flood risk expected at this location and date."),
+                1: ("⚠️ MODERATE WATCH", "Elevated moisture or runoff; monitor local basin conditions."),
+                0: ("✅ SAFE", "Low projected flood risk under current parameters."),
+            }
+            badge_text, summary_text = severity_labels[result["severity"]]
 
-        st.markdown(f"### {badge_text}")
-        st.caption(f"{summary_text} — **Region:** {result['region']} | **Date:** {result['date']}")
+            st.markdown(f"### {badge_text}")
+            st.caption(f"{summary_text} — **Region:** {result['region']} | **Date:** {result['date']}")
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("AI Confidence", f"{result['confidence'] * 100:.1f}%")
-        m2.metric("Projected Rainfall", f"{result['precip']:.2f} mm/hr")
-        m3.metric("Runoff Index", f"{result['runoff_index']:.2f}")
-        m4.metric("Rootzone Soil Moisture", f"{result['sm_rootzone']:.2f}")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("AI Confidence", f"{result['confidence'] * 100:.1f}%")
+            m2.metric("Projected Rainfall", f"{result['precip']:.2f} mm/hr")
+            m3.metric("Runoff Index", f"{result['runoff_index']:.2f}")
+            m4.metric("Rootzone Soil Moisture", f"{result['sm_rootzone']:.2f}")
 
-        point_df = pd.DataFrame([{
-            "lat": result["lat"],
-            "lon": result["lon"],
-            "Region": result["region"],
-            "Rainfall (mm/hr)": round(result["precip"], 2),
-            "Runoff Index": round(result["runoff_index"], 2),
-            "Elevation (m)": round(result["elevation"], 0),
-        }])
-        point_fig = px.scatter_geo(
-            point_df,
-            lat="lat",
-            lon="lon",
-            hover_name="Region",
-            hover_data=["Rainfall (mm/hr)", "Runoff Index", "Elevation (m)"],
-            scope="asia",
-            projection="natural earth",
-        )
-        point_fig.update_geos(
-            center={"lat": result["lat"], "lon": result["lon"]},
-            projection_scale=4,
-            showcountries=True,
-            countrycolor="rgb(150, 150, 150)",
-            showland=True,
-            landcolor="rgb(245, 247, 249)",
-            showocean=True,
-            oceancolor="rgb(225, 240, 255)",
-        )
-        point_fig.update_traces(marker=dict(size=14, color="#E74C3C"))
-        point_fig.update_layout(margin=dict(l=0, r=0, t=10, b=0), height=420)
-        st.plotly_chart(point_fig, use_container_width=True)
+            point_df = pd.DataFrame([{
+                "lat": result["lat"],
+                "lon": result["lon"],
+                "Region": result["region"],
+                "Rainfall (mm/hr)": round(result["precip"], 2),
+                "Runoff Index": round(result["runoff_index"], 2),
+                "Elevation (m)": round(result["elevation"], 0),
+            }])
+            point_fig = px.scatter_geo(
+                point_df,
+                lat="lat",
+                lon="lon",
+                hover_name="Region",
+                hover_data=["Rainfall (mm/hr)", "Runoff Index", "Elevation (m)"],
+                scope="asia",
+                projection="natural earth",
+            )
+            point_fig.update_geos(
+                center={"lat": result["lat"], "lon": result["lon"]},
+                projection_scale=4,
+                showcountries=True,
+                countrycolor="rgb(150, 150, 150)",
+                showland=True,
+                landcolor="rgb(245, 247, 249)",
+                showocean=True,
+                oceancolor="rgb(225, 240, 255)",
+            )
+            point_fig.update_traces(marker=dict(size=14, color="#E74C3C"))
+            point_fig.update_layout(margin=dict(l=0, r=0, t=10, b=0), height=420)
+            st.plotly_chart(point_fig, use_container_width=True)
 else:
     st.warning("Please verify your dataset path.")
