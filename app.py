@@ -356,28 +356,58 @@ if deep_model is not None:
 
     with tab3:
         st.subheader(f"Consolidated Regional Severe Flood Schedule (Next 5 Events from {selected_week})")
-        st.markdown("Chronological schedule of distinct regional flood spells starting from your selected forecast week.")
+        st.markdown("Chronological schedule of distinct regional flood spells (capped at 14-day windows) starting from your selected forecast week.")
 
         window_df = future_df[future_df["week_date"] >= selected_week].copy()
         severe_df = window_df[window_df["effective_severity"] == 2].copy()
 
         if len(severe_df) > 0:
-            severe_df = severe_df.sort_values(["Region", "week_date"]).copy()
-            severe_df["dt"] = pd.to_datetime(severe_df["week_date"])
+            # Aggregate to unique Region + week_date first so multiple grid points don't skew spell boundaries
+            weekly_region = (
+                severe_df.groupby(["Region", "week_date"], as_index=False)
+                .agg(
+                    max_precip=("projected_precip", "max"),
+                    avg_runoff=("projected_runoff", "mean"),
+                    avg_confidence=("severity_proba", "mean"),
+                )
+                .sort_values(["Region", "week_date"])
+                .reset_index(drop=True)
+            )
+            weekly_region["dt"] = pd.to_datetime(weekly_region["week_date"])
 
-            prev_region = severe_df["Region"].shift(1)
-            gap_days = (severe_df["dt"] - severe_df["dt"].shift(1)).dt.days
-            severe_df["spell_id"] = ((severe_df["Region"] != prev_region) | (gap_days > 14)).cumsum()
+            # Split into discrete spells whenever Region changes, gap > 7 days, or spell reaches 2 weeks (14 days)
+            spell_ids = []
+            current_spell = 0
+            spell_start = None
+            prev_reg = None
+            prev_dt = None
+
+            for _, row in weekly_region.iterrows():
+                reg = row["Region"]
+                dt_val = row["dt"]
+                if (
+                    reg != prev_reg
+                    or prev_dt is None
+                    or (dt_val - prev_dt).days > 7
+                    or (dt_val - spell_start).days >= 14
+                ):
+                    current_spell += 1
+                    spell_start = dt_val
+                spell_ids.append(current_spell)
+                prev_reg = reg
+                prev_dt = dt_val
+
+            weekly_region["spell_id"] = spell_ids
 
             consolidated = (
-                severe_df.groupby(["Region", "spell_id"], as_index=False)
+                weekly_region.groupby(["Region", "spell_id"], as_index=False)
                 .agg(
                     start_date=("dt", "min"),
                     end_date=("dt", "max"),
                     active_weeks=("week_date", "nunique"),
-                    max_precip=("projected_precip", "max"),
-                    avg_runoff=("projected_runoff", "mean"),
-                    avg_confidence=("severity_proba", "mean"),
+                    max_precip=("max_precip", "max"),
+                    avg_runoff=("avg_runoff", "mean"),
+                    avg_confidence=("avg_confidence", "mean"),
                 )
             )
             consolidated["end_date"] = consolidated["end_date"] + pd.Timedelta(days=6)
